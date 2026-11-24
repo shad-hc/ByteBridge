@@ -20,7 +20,12 @@ export type ConnectionStatus =
   | "unreachable";
 
 
-const RECONNECT_GRACE_MS = 6000;
+const CONNECT_TIMEOUT_MS = 20000;
+
+
+const MAX_CONNECT_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 1000;
+const PEER_RETRY_WAIT_MS = CONNECT_TIMEOUT_MS + 10000;
 
 export function useRoomConnection(
   roomId: string,
@@ -36,68 +41,121 @@ export function useRoomConnection(
     setConnectionStatus(status);
   }
 
-  
   const peerIdRef = useRef<string | null>(null);
   const isInitiatorRef = useRef(false);
-  
-   const reconnectingRef = useRef(false);
+  const attemptsRef = useRef(0);
+  const pendingOfferRef = useRef<WebRTCConnection | null>(null);
+  const failedConnRef = useRef<WebRTCConnection | null>(null);
+
+  const attemptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const peerWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     const worker = new Worker("/worker.js");
     workerRef.current = worker;
     const socket = getSignalingSocket();
 
-   
+    function clearTimers() {
+      for (const ref of [attemptTimerRef, retryTimerRef, peerWaitTimerRef]) {
+        if (ref.current) clearTimeout(ref.current);
+        ref.current = null;
+      }
+    }
+
+    function isChannelOpen(): boolean {
+      return getConnection()?.dataChannel?.readyState === "open";
+    }
+
+    function giveUp() {
+      clearTimers();
+      pendingOfferRef.current = null;
+      destroyConnection();
+      updateStatus("disconnected");
+    }
+
     function wireConnection(conn: WebRTCConnection) {
+      failedConnRef.current = null;
       conn.onConnect = () => {
-        reconnectingRef.current = false;
+        if (conn !== getConnection()) return;
+        clearTimers();
+        attemptsRef.current = 0;
+        pendingOfferRef.current = null;
         updateStatus("connected");
       };
-      conn.onError = () => handleConnectionProblem();
-      conn.onClose = () => handleConnectionProblem();
+      conn.onError = () => handleConnectionProblem(conn);
+      conn.onClose = () => handleConnectionProblem(conn);
+
+      if (attemptTimerRef.current) clearTimeout(attemptTimerRef.current);
+      attemptTimerRef.current = setTimeout(() => {
+        attemptTimerRef.current = null;
+        if (conn === getConnection() && !isChannelOpen()) {
+          handleConnectionProblem(conn);
+        }
+      }, CONNECT_TIMEOUT_MS);
+
       onConnectionReady(conn, worker);
     }
 
+    function handleConnectionProblem(conn: WebRTCConnection) {
+      if (conn !== getConnection()) return;
+      if (failedConnRef.current === conn) return;
+      failedConnRef.current = conn;
 
-    async function handleConnectionProblem() {
-      if (reconnectingRef.current) return;
-
-      // Signaling is down, so no new offer can get through. Rejoining after the
-      // socket reopens re-establishes the peer connection.
+      clearTimers();
+      if (pendingOfferRef.current === conn) pendingOfferRef.current = null;
       if (!socket.isOpen) {
         updateStatus("unreachable");
         return;
       }
 
-      if (isInitiatorRef.current && peerIdRef.current) {
-        reconnectingRef.current = true;
-        updateStatus("connecting");
-        try {
-          await initiateOffer(peerIdRef.current);
-        } catch {
-          updateStatus("disconnected");
-          destroyConnection();
-          reconnectingRef.current = false;
-        }
+      const peerId = peerIdRef.current;
+      if (!peerId) {
+        giveUp();
         return;
       }
 
+      if (isInitiatorRef.current) {
+        if (attemptsRef.current >= MAX_CONNECT_ATTEMPTS) {
+          giveUp();
+          return;
+        }
+        updateStatus("connecting");
+        const delay = RETRY_BASE_DELAY_MS * Math.max(1, attemptsRef.current);
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = null;
+          if (peerIdRef.current === peerId) void initiateOffer(peerId);
+        }, delay);
+        return;
+      }
 
       updateStatus("connecting");
-      setTimeout(() => {
-        if (statusRef.current !== "connected") {
-          updateStatus("disconnected");
-          destroyConnection();
-        }
-      }, RECONNECT_GRACE_MS);
+      peerWaitTimerRef.current = setTimeout(() => {
+        peerWaitTimerRef.current = null;
+        if (statusRef.current !== "connected") giveUp();
+      }, PEER_RETRY_WAIT_MS);
     }
 
     async function initiateOffer(targetId: string) {
+      clearTimers();
       peerIdRef.current = targetId;
       isInitiatorRef.current = true;
+      attemptsRef.current += 1;
+      updateStatus("connecting");
+
       const conn = createConnection();
+      pendingOfferRef.current = conn;
       wireConnection(conn);
-      const offer = await conn.createOffer();
+
+      let offer: RTCSessionDescriptionInit;
+      try {
+        offer = await conn.createOffer();
+      } catch {
+        handleConnectionProblem(conn);
+        return;
+      }
+
+      if (conn !== getConnection()) return;
 
       socket.send({
         type: "sending-signal",
@@ -107,17 +165,38 @@ export function useRoomConnection(
       });
     }
 
-
     async function handleUserJoined(
       payload: Extract<ServerToClientMessage, { type: "user-joined" }>,
     ) {
-      updateStatus("connecting");
+      const pending = pendingOfferRef.current;
+      if (
+        pending &&
+        pending === getConnection() &&
+        peerIdRef.current === payload.callerID &&
+        socket.clientId > payload.callerID
+      ) {
+        return;
+      }
+
+      clearTimers();
       peerIdRef.current = payload.callerID;
       isInitiatorRef.current = false;
-      reconnectingRef.current = false;
+      pendingOfferRef.current = null;
+      attemptsRef.current = 0;
+      updateStatus("connecting");
+
       const conn = createConnection();
       wireConnection(conn);
-      const answer = await conn.createAnswer(payload.signal);
+
+      let answer: RTCSessionDescriptionInit;
+      try {
+        answer = await conn.createAnswer(payload.signal);
+      } catch {
+        handleConnectionProblem(conn);
+        return;
+      }
+      if (conn !== getConnection()) return;
+
       socket.send({
         type: "returning-signal",
         callerID: payload.callerID,
@@ -125,32 +204,51 @@ export function useRoomConnection(
       });
     }
 
+    function handleReturnedSignal(
+      msg: Extract<ServerToClientMessage, { type: "receiving-returned-signal" }>,
+    ) {
+      const conn = getConnection();
+      if (!conn || conn !== pendingOfferRef.current) return;
+      if (msg.id !== peerIdRef.current) return;
+      pendingOfferRef.current = null;
+      conn.handleAnswer(msg.signal).catch(() => handleConnectionProblem(conn));
+    }
+
     socket.onMessage = (msg) => {
       switch (msg.type) {
-        case "all-users":
-          if (msg.users.length === 0) {
+        case "all-users": {
+          const peerId = msg.users[0];
+          if (!peerId) {
+            if (isChannelOpen()) break;
+            clearTimers();
+            peerIdRef.current = null;
+            pendingOfferRef.current = null;
+            destroyConnection();
             updateStatus("waiting");
-          } else {
-            updateStatus("connecting");
-            reconnectingRef.current = false;
-            initiateOffer(msg.users[0]);
+            break;
           }
+          if (isChannelOpen() && peerIdRef.current === peerId) {
+            updateStatus("connected");
+            break;
+          }
+          attemptsRef.current = 0;
+          void initiateOffer(peerId);
           break;
+        }
         case "user-joined":
-          handleUserJoined(msg);
+          void handleUserJoined(msg);
           break;
         case "receiving-returned-signal":
-          getConnection()?.handleAnswer(msg.signal);
+          handleReturnedSignal(msg);
           break;
         case "room-full":
           toast.error("Room is full");
           router.push("/");
           break;
         case "user-left":
-          reconnectingRef.current = false;
+          if (peerIdRef.current && msg.id !== peerIdRef.current) break;
           peerIdRef.current = null;
-          destroyConnection();
-          updateStatus("disconnected");
+          giveUp();
           break;
       }
     };
@@ -159,22 +257,22 @@ export function useRoomConnection(
       socket.send({ type: "join-room", roomId, clientId: socket.clientId });
     };
 
- 
     socket.onClose = () => {
-      const stillConnected = getConnection()?.dataChannel?.readyState === "open";
-      if (!stillConnected) updateStatus("unreachable");
+      if (!isChannelOpen()) {
+        clearTimers();
+        updateStatus("unreachable");
+      }
     };
-
     socket.connect();
-
-    return () => {
-      socket.onMessage = null;
-      socket.onOpen = null;
-      socket.onClose = null;
-      worker.terminate();
-      disconnectSignalingSocket();
-      destroyConnection();
-    };
+    // return () => {
+    //   clearTimers();
+    //   socket.onMessage = null;
+    //   socket.onOpen = null;
+    //   socket.onClose = null;
+    //   worker.terminate();
+    //   disconnectSignalingSocket();
+    //   destroyConnection();
+    // };
   }, []);
 
   return { connectionStatus, workerRef };

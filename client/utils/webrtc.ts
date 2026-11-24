@@ -8,7 +8,6 @@ if (process.env.NEXT_PUBLIC_TURN_URL) {
   });
 }
 
-
 const ICE_GATHERING_TIMEOUT_MS = 3000;
 
 function waitForIceGatheringComplete(pc: RTCPeerConnection): Promise<void> {
@@ -99,7 +98,6 @@ export class WebRTCConnection {
     this.pc.close();
   }
 }
-
 
 let connection: WebRTCConnection | null = null;
 

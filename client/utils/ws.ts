@@ -14,7 +14,6 @@ function getOrCreateClientId(): string {
     sessionStorage.setItem(CLIENT_ID_KEY, id);
     return id;
   } catch {
-    // Storage blocked (private mode, sandboxed iframe): fall back to a fresh id.
     return crypto.randomUUID();
   }
 }
@@ -101,10 +100,21 @@ export class SignalingSocket {
 
 let socket: SignalingSocket | null = null;
 
+
+export function getSignalingUrl(): string {
+  const url = process.env.NEXT_PUBLIC_SIGNALING_URL;
+  if (url) return url;
+  return "ws://localhost:8000";
+}
+
+
+export function getSignalingHttpUrl(): string {
+  return getSignalingUrl().replace(/^ws/, "http");
+}
+
 export function getSignalingSocket(): SignalingSocket {
   if (!socket) {
-    const url = process.env.NEXT_PUBLIC_SIGNALING_URL || "ws://localhost:8000";
-    socket = new SignalingSocket(url);
+    socket = new SignalingSocket(getSignalingUrl());
   }
   return socket;
 }

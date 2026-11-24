@@ -5,6 +5,7 @@ import { motion } from "framer-motion";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { useRouter } from "next/navigation";
 import toast from "react-hot-toast";
+import { getSignalingHttpUrl } from "@/utils/ws";
 
 
 export default function ReceivePage() {
@@ -15,9 +16,7 @@ export default function ReceivePage() {
   async function handleJoin() {
     if (roomId.length !== 6 || checking) return;
     setChecking(true);
-    let base =
-      process.env.NEXT_PUBLIC_SIGNALING_URL || "http://localhost:8000";
-    if (base.startsWith("ws")) base = "http" + base.slice(2);
+    const base = getSignalingHttpUrl();
     try {
       const res = await fetch(`${base}/room/${roomId}`);
       const data = (await res.json()) as { exists: boolean };
